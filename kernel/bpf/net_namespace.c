@@ -2,6 +2,7 @@
 
 #include <linux/bpf.h>
 #include <linux/bpf-netns.h>
+#include <linux/bpf_verifier.h>
 #include <linux/filter.h>
 #include <net/net_namespace.h>
 
@@ -413,22 +414,25 @@ static int netns_bpf_max_progs(enum netns_bpf_attach_type type)
 }
 
 static int netns_bpf_link_attach(struct net *net, struct bpf_link *link,
-				 enum netns_bpf_attach_type type)
+				 enum netns_bpf_attach_type type,
+				 struct bpf_verifier_log *log)
 {
 	struct bpf_netns_link *net_link =
 		container_of(link, struct bpf_netns_link, link);
 	struct bpf_prog_array *run_array;
-	int cnt, err;
+	int cnt, limit, err;
 
 	mutex_lock(&netns_bpf_mutex);
 
 	cnt = link_count(net, type);
-	if (cnt >= netns_bpf_max_progs(type)) {
+	limit = netns_bpf_max_progs(type);
+	if (cnt >= limit) {
+		bpf_log(log, "Prog count %d reaches the limit %d.\n", cnt, limit);
 		err = -E2BIG;
 		goto out_unlock;
 	}
-	/* Links are not compatible with attaching prog directly */
 	if (net->bpf.progs[type]) {
+		bpf_log(log, "A program is already attached directly at this attach type.\n");
 		err = -EEXIST;
 		goto out_unlock;
 	}
@@ -436,6 +440,8 @@ static int netns_bpf_link_attach(struct net *net, struct bpf_link *link,
 	switch (type) {
 	case NETNS_BPF_FLOW_DISSECTOR:
 		err = flow_dissector_bpf_prog_attach_check(net, link->prog);
+		if (err)
+			bpf_log(log, "Flow dissector check failed.\n");
 		break;
 	case NETNS_BPF_SK_LOOKUP:
 		err = 0; /* nothing to check */
@@ -468,7 +474,8 @@ out_unlock:
 	return err;
 }
 
-int netns_bpf_link_create(const union bpf_attr *attr, struct bpf_prog *prog)
+int netns_bpf_link_create(const union bpf_attr *attr, struct bpf_prog *prog,
+			  struct bpf_verifier_log *log)
 {
 	enum netns_bpf_attach_type netns_type;
 	struct bpf_link_primer link_primer;
@@ -477,17 +484,23 @@ int netns_bpf_link_create(const union bpf_attr *attr, struct bpf_prog *prog)
 	struct net *net;
 	int err;
 
-	if (attr->link_create.flags)
+	if (attr->link_create.flags) {
+		bpf_log(log, "flags must be zero.\n");
 		return -EINVAL;
+	}
 
 	type = attr->link_create.attach_type;
 	netns_type = to_netns_bpf_attach_type(type);
-	if (netns_type < 0)
+	if (netns_type < 0) {
+		bpf_log(log, "Invalid attach_type.\n");
 		return -EINVAL;
+	}
 
 	net = get_net_ns_by_fd(attr->link_create.target_fd);
-	if (IS_ERR(net))
+	if (IS_ERR(net)) {
+		bpf_log(log, "Invalid target_fd.\n");
 		return PTR_ERR(net);
+	}
 
 	net_link = kzalloc_obj(*net_link, GFP_USER);
 	if (!net_link) {
@@ -505,7 +518,7 @@ int netns_bpf_link_create(const union bpf_attr *attr, struct bpf_prog *prog)
 		goto out_put_net;
 	}
 
-	err = netns_bpf_link_attach(net, &net_link->link, netns_type);
+	err = netns_bpf_link_attach(net, &net_link->link, netns_type, log);
 	if (err) {
 		bpf_link_cleanup(&link_primer);
 		goto out_put_net;
