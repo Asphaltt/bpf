@@ -33,7 +33,7 @@ static DEFINE_MUTEX(sockmap_mutex);
 
 static int sock_map_prog_update(struct bpf_map *map, struct bpf_prog *prog,
 				struct bpf_prog *old, struct bpf_link *link,
-				u32 which);
+				u32 which, struct netlink_ext_ack *extack);
 static struct sk_psock_progs *sock_map_progs(struct bpf_map *map);
 
 static struct bpf_map *sock_map_alloc(union bpf_attr *attr)
@@ -79,7 +79,7 @@ int sock_map_get_from_fd(const union bpf_attr *attr, struct bpf_prog *prog)
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 	mutex_lock(&sockmap_mutex);
-	ret = sock_map_prog_update(map, prog, NULL, NULL, attr->attach_type);
+	ret = sock_map_prog_update(map, prog, NULL, NULL, attr->attach_type, NULL);
 	mutex_unlock(&sockmap_mutex);
 	return ret;
 }
@@ -108,7 +108,7 @@ int sock_map_prog_detach(const union bpf_attr *attr, enum bpf_prog_type ptype)
 	}
 
 	mutex_lock(&sockmap_mutex);
-	ret = sock_map_prog_update(map, NULL, prog, NULL, attr->attach_type);
+	ret = sock_map_prog_update(map, NULL, prog, NULL, attr->attach_type, NULL);
 	mutex_unlock(&sockmap_mutex);
 put_prog:
 	bpf_prog_put(prog);
@@ -1490,7 +1490,8 @@ static struct sk_psock_progs *sock_map_progs(struct bpf_map *map)
 }
 
 static int sock_map_prog_link_lookup(struct bpf_map *map, struct bpf_prog ***pprog,
-				     struct bpf_link ***plink, u32 which)
+				     struct bpf_link ***plink, u32 which,
+				     struct netlink_ext_ack *extack)
 {
 	struct sk_psock_progs *progs = sock_map_progs(map);
 	struct bpf_prog **cur_pprog;
@@ -1511,18 +1512,25 @@ static int sock_map_prog_link_lookup(struct bpf_map *map, struct bpf_prog ***ppr
 		break;
 #endif
 	case BPF_SK_SKB_STREAM_VERDICT:
-		if (progs->skb_verdict)
+		if (progs->skb_verdict) {
+			NL_SET_ERR_MSG(extack,
+				       "Cannot attach skb_stream_verdict while skb_verdict is attached.");
 			return -EBUSY;
+		}
 		cur_pprog = &progs->stream_verdict;
 		cur_plink = &progs->stream_verdict_link;
 		break;
 	case BPF_SK_SKB_VERDICT:
-		if (progs->stream_verdict)
+		if (progs->stream_verdict) {
+			NL_SET_ERR_MSG(extack,
+				       "Cannot attach skb_verdict while skb_stream_verdict is attached.");
 			return -EBUSY;
+		}
 		cur_pprog = &progs->skb_verdict;
 		cur_plink = &progs->skb_verdict_link;
 		break;
 	default:
+		NL_SET_ERR_MSG(extack, "Invalid attach_type.");
 		return -EOPNOTSUPP;
 	}
 
@@ -1533,12 +1541,15 @@ static int sock_map_prog_link_lookup(struct bpf_map *map, struct bpf_prog ***ppr
 }
 
 static int sock_map_prog_attach_check(enum bpf_attach_type attach_type,
-				      struct bpf_prog *prog)
+				      struct bpf_prog *prog,
+				      struct netlink_ext_ack *extack)
 {
 	/* A stream parser must not modify the skb, only measure it. */
 	if (prog && attach_type == BPF_SK_SKB_STREAM_PARSER &&
-	    prog->aux->changes_pkt_data)
+	    prog->aux->changes_pkt_data) {
+		NL_SET_ERR_MSG(extack, "Stream parser must not modify the skb.");
 		return -EINVAL;
+	}
 
 	return 0;
 }
@@ -1551,17 +1562,17 @@ static int sock_map_prog_attach_check(enum bpf_attach_type attach_type,
  */
 static int sock_map_prog_update(struct bpf_map *map, struct bpf_prog *prog,
 				struct bpf_prog *old, struct bpf_link *link,
-				u32 which)
+				u32 which, struct netlink_ext_ack *extack)
 {
 	struct bpf_prog **pprog;
 	struct bpf_link **plink;
 	int ret;
 
-	ret = sock_map_prog_link_lookup(map, &pprog, &plink, which);
+	ret = sock_map_prog_link_lookup(map, &pprog, &plink, which, extack);
 	if (ret)
 		return ret;
 
-	ret = sock_map_prog_attach_check(which, prog);
+	ret = sock_map_prog_attach_check(which, prog, extack);
 	if (ret)
 		return ret;
 
@@ -1605,7 +1616,7 @@ int sock_map_bpf_prog_query(const union bpf_attr *attr,
 
 	rcu_read_lock();
 
-	ret = sock_map_prog_link_lookup(map, &pprog, NULL, attr->query.attach_type);
+	ret = sock_map_prog_link_lookup(map, &pprog, NULL, attr->query.attach_type, NULL);
 	if (ret)
 		goto end;
 
@@ -1763,7 +1774,7 @@ static void sock_map_link_release(struct bpf_link *link)
 		goto out;
 
 	WARN_ON_ONCE(sock_map_prog_update(sockmap_link->map, NULL, link->prog, link,
-					  link->attach_type));
+					  link->attach_type, NULL));
 
 	bpf_map_put_with_uref(sockmap_link->map);
 	sockmap_link->map = NULL;
@@ -1809,7 +1820,7 @@ static int sock_map_link_update_prog(struct bpf_link *link,
 		goto out;
 	}
 
-	ret = sock_map_prog_attach_check(link->attach_type, prog);
+	ret = sock_map_prog_attach_check(link->attach_type, prog, NULL);
 	if (ret)
 		goto out;
 
@@ -1819,7 +1830,7 @@ static int sock_map_link_update_prog(struct bpf_link *link,
 	}
 
 	ret = sock_map_prog_link_lookup(sockmap_link->map, &pprog, &plink,
-					link->attach_type);
+					link->attach_type, NULL);
 	if (ret)
 		goto out;
 
@@ -1887,7 +1898,8 @@ static const struct bpf_link_ops sock_map_link_ops = {
 	.show_fdinfo = sock_map_link_show_fdinfo,
 };
 
-int sock_map_link_create(const union bpf_attr *attr, struct bpf_prog *prog)
+int sock_map_link_create(const union bpf_attr *attr, struct bpf_prog *prog,
+			 struct netlink_ext_ack *extack)
 {
 	struct bpf_link_primer link_primer;
 	struct sockmap_link *sockmap_link;
@@ -1895,13 +1907,18 @@ int sock_map_link_create(const union bpf_attr *attr, struct bpf_prog *prog)
 	struct bpf_map *map;
 	int ret;
 
-	if (attr->link_create.flags)
+	if (attr->link_create.flags) {
+		NL_SET_ERR_MSG(extack, "flags must be zero.");
 		return -EINVAL;
+	}
 
 	map = bpf_map_get_with_uref(attr->link_create.target_fd);
-	if (IS_ERR(map))
+	if (IS_ERR(map)) {
+		NL_SET_ERR_MSG(extack, "Invalid target_fd.");
 		return PTR_ERR(map);
+	}
 	if (map->map_type != BPF_MAP_TYPE_SOCKMAP && map->map_type != BPF_MAP_TYPE_SOCKHASH) {
+		NL_SET_ERR_MSG(extack, "Map type must be SOCKMAP or SOCKHASH.");
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1924,7 +1941,7 @@ int sock_map_link_create(const union bpf_attr *attr, struct bpf_prog *prog)
 	}
 
 	mutex_lock(&sockmap_mutex);
-	ret = sock_map_prog_update(map, prog, NULL, &sockmap_link->link, attach_type);
+	ret = sock_map_prog_update(map, prog, NULL, &sockmap_link->link, attach_type, extack);
 	mutex_unlock(&sockmap_mutex);
 	if (ret) {
 		bpf_link_cleanup(&link_primer);

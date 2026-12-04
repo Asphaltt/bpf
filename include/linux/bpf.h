@@ -66,6 +66,7 @@ struct bpf_token;
 struct user_namespace;
 struct super_block;
 struct inode;
+struct netlink_ext_ack;
 
 extern struct idr btf_idr;
 extern spinlock_t btf_idr_lock;
@@ -4078,7 +4079,8 @@ int sock_map_prog_detach(const union bpf_attr *attr, enum bpf_prog_type ptype);
 int sock_map_update_elem_sys(struct bpf_map *map, void *key, void *value, u64 flags);
 int sock_map_bpf_prog_query(const union bpf_attr *attr,
 			    union bpf_attr __user *uattr);
-int sock_map_link_create(const union bpf_attr *attr, struct bpf_prog *prog);
+int sock_map_link_create(const union bpf_attr *attr, struct bpf_prog *prog,
+			 struct netlink_ext_ack *extack);
 
 void sock_map_unhash(struct sock *sk);
 void sock_map_destroy(struct sock *sk);
@@ -4182,7 +4184,8 @@ static inline int sock_map_bpf_prog_query(const union bpf_attr *attr,
 	return -EINVAL;
 }
 
-static inline int sock_map_link_create(const union bpf_attr *attr, struct bpf_prog *prog)
+static inline int sock_map_link_create(const union bpf_attr *attr, struct bpf_prog *prog,
+				       struct netlink_ext_ack *extack)
 {
 	return -EOPNOTSUPP;
 }
