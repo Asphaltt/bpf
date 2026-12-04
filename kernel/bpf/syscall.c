@@ -6219,7 +6219,7 @@ static int link_create(union bpf_attr *attr, bpfptr_t uattr, struct bpf_common_a
 			ret = netkit_link_attach(attr, prog);
 		break;
 	case BPF_PROG_TYPE_NETFILTER:
-		ret = bpf_nf_link_attach(attr, prog);
+		ret = bpf_nf_link_attach(attr, prog, &extack);
 		break;
 #endif
 	case BPF_PROG_TYPE_PERF_EVENT:

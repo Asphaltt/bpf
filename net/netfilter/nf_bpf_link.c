@@ -177,47 +177,59 @@ static const struct bpf_link_ops bpf_nf_link_lops = {
 	.update_prog = bpf_nf_link_update,
 };
 
-static int bpf_nf_check_pf_and_hooks(const union bpf_attr *attr)
+static int bpf_nf_check_pf_and_hooks(const union bpf_attr *attr, struct netlink_ext_ack *extack)
 {
 	int prio;
 
 	switch (attr->link_create.netfilter.pf) {
 	case NFPROTO_IPV4:
 	case NFPROTO_IPV6:
-		if (attr->link_create.netfilter.hooknum >= NF_INET_NUMHOOKS)
+		if (attr->link_create.netfilter.hooknum >= NF_INET_NUMHOOKS) {
+			NL_SET_ERR_MSG(extack, "Invalid netfilter.hooknum.");
 			return -EPROTO;
+		}
 		break;
 	default:
+		NL_SET_ERR_MSG(extack, "Invalid netfilter.pf.");
 		return -EAFNOSUPPORT;
 	}
 
-	if (attr->link_create.netfilter.flags & ~BPF_F_NETFILTER_IP_DEFRAG)
+	if (attr->link_create.netfilter.flags & ~BPF_F_NETFILTER_IP_DEFRAG) {
+		NL_SET_ERR_MSG(extack, "Invalid netfilter.flags.");
 		return -EOPNOTSUPP;
+	}
 
 	/* make sure conntrack confirm is always last */
 	prio = attr->link_create.netfilter.priority;
-	if (prio == NF_IP_PRI_FIRST)
+	if (prio == NF_IP_PRI_FIRST) {
+		NL_SET_ERR_MSG(extack, "netfilter.priority cannot be NF_IP_PRI_FIRST.");
 		return -ERANGE;  /* sabotage_in and other warts */
-	else if (prio == NF_IP_PRI_LAST)
+	} else if (prio == NF_IP_PRI_LAST) {
+		NL_SET_ERR_MSG(extack, "netfilter.priority cannot be NF_IP_PRI_LAST.");
 		return -ERANGE;  /* e.g. conntrack confirm */
-	else if ((attr->link_create.netfilter.flags & BPF_F_NETFILTER_IP_DEFRAG) &&
-		 prio <= NF_IP_PRI_CONNTRACK_DEFRAG)
-		return -ERANGE;  /* cannot use defrag if prog runs before nf_defrag */
+	} else if ((attr->link_create.netfilter.flags & BPF_F_NETFILTER_IP_DEFRAG) &&
+		 prio <= NF_IP_PRI_CONNTRACK_DEFRAG) {
+		NL_SET_ERR_MSG(extack, "Cannot use defrag if prog runs before nf_defrag.");
+		return -ERANGE;
+	}
 
 	return 0;
 }
 
-int bpf_nf_link_attach(const union bpf_attr *attr, struct bpf_prog *prog)
+int bpf_nf_link_attach(const union bpf_attr *attr, struct bpf_prog *prog,
+		       struct netlink_ext_ack *extack)
 {
 	struct net *net = current->nsproxy->net_ns;
 	struct bpf_link_primer link_primer;
 	struct bpf_nf_link *link;
 	int err;
 
-	if (attr->link_create.flags)
+	if (attr->link_create.flags) {
+		NL_SET_ERR_MSG(extack, "flags must be zero.");
 		return -EINVAL;
+	}
 
-	err = bpf_nf_check_pf_and_hooks(attr);
+	err = bpf_nf_check_pf_and_hooks(attr, extack);
 	if (err)
 		return err;
 
@@ -249,6 +261,7 @@ int bpf_nf_link_attach(const union bpf_attr *attr, struct bpf_prog *prog)
 	if (attr->link_create.netfilter.flags & BPF_F_NETFILTER_IP_DEFRAG) {
 		err = bpf_nf_enable_defrag(link);
 		if (err) {
+			NL_SET_ERR_MSG(extack, "Enable defrag failed.");
 			bpf_link_cleanup(&link_primer);
 			return err;
 		}
@@ -256,6 +269,7 @@ int bpf_nf_link_attach(const union bpf_attr *attr, struct bpf_prog *prog)
 
 	err = nf_register_net_hook(net, &link->hook_ops);
 	if (err) {
+		NL_SET_ERR_MSG(extack, "Register hook failed.");
 		bpf_nf_disable_defrag(link);
 		bpf_link_cleanup(&link_primer);
 		return err;

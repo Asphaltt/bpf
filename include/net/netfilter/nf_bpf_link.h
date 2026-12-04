@@ -6,9 +6,11 @@ struct bpf_nf_ctx {
 };
 
 #if IS_ENABLED(CONFIG_NETFILTER_BPF_LINK)
-int bpf_nf_link_attach(const union bpf_attr *attr, struct bpf_prog *prog);
+int bpf_nf_link_attach(const union bpf_attr *attr, struct bpf_prog *prog,
+		       struct netlink_ext_ack *extack);
 #else
-static inline int bpf_nf_link_attach(const union bpf_attr *attr, struct bpf_prog *prog)
+static inline int bpf_nf_link_attach(const union bpf_attr *attr, struct bpf_prog *prog,
+				     struct netlink_ext_ack *extack)
 {
 	return -EOPNOTSUPP;
 }
