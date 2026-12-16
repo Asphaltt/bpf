@@ -26425,6 +26425,13 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 					"Extension program may sleep, while original does not\n");
 				return -EINVAL;
 			}
+
+			if (tgt_prog->type == BPF_PROG_TYPE_XDP &&
+			    prog->aux->xdp_has_frags != aux->xdp_has_frags) {
+				bpf_log(log,
+					"Freplace prog and target differ in XDP fragment support.\n");
+				return -EINVAL;
+			}
 		}
 		if (!tgt_prog->jited) {
 			bpf_log(log, "Can attach to only JITed progs\n");
