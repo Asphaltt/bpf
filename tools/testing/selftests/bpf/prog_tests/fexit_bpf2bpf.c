@@ -593,6 +593,56 @@ out:
 	freplace_progmap__destroy(skel);
 }
 
+static void test_freplace_xdp_frags(bool mismatch_at_load)
+{
+	struct freplace_progmap *skel = NULL;
+	struct bpf_program *ext, *target;
+	struct xdp_dummy *tgt;
+	struct bpf_link *link;
+	int err, fd;
+
+	tgt = xdp_dummy__open();
+	if (!ASSERT_OK_PTR(tgt, "open_target"))
+		return;
+
+	err = bpf_program__set_flags(tgt->progs.xdp_dummy_prog, BPF_F_XDP_HAS_FRAGS);
+	if (!ASSERT_OK(err, "bpf_program__set_flags"))
+		goto out;
+
+	err = xdp_dummy__load(tgt);
+	if (!ASSERT_OK(err, "xdp_dummy__load"))
+		goto out;
+
+	skel = freplace_progmap__open();
+	if (!ASSERT_OK_PTR(skel, "freplace_progmap__open"))
+		goto out;
+
+	ext = skel->progs.xdp_cpumap_prog;
+	target = mismatch_at_load ? tgt->progs.xdp_dummy_prog : tgt->progs.__x64_sys_nop;
+	fd = bpf_program__fd(target);
+	err = bpf_program__set_attach_target(ext, fd, bpf_program__name(target));
+	if (!ASSERT_OK(err, "bpf_program__set_attach_target"))
+		goto out;
+
+	err = freplace_progmap__load(skel);
+	if (mismatch_at_load) {
+		ASSERT_EQ(err, -EINVAL, "freplace_progmap__load");
+		goto out;
+	}
+	if (!ASSERT_OK(err, "freplace_progmap__load"))
+		goto out;
+
+	/* Switch from a linear XDP target to one that supports fragments. */
+	fd = bpf_program__fd(tgt->progs.xdp_dummy_prog);
+	link = bpf_program__attach_freplace(ext, fd, "xdp_dummy_prog");
+	ASSERT_EQ(libbpf_get_error(link), -EINVAL, "bpf_program__attach_freplace");
+	bpf_link__destroy(link);
+
+out:
+	freplace_progmap__destroy(skel);
+	xdp_dummy__destroy(tgt);
+}
+
 static void test_sleepable_fentry_to_xdp(void)
 {
 	struct fentry_sleepable *skel = NULL;
@@ -680,6 +730,10 @@ void serial_test_fexit_bpf2bpf(void)
 		test_func_replace_ret_pair();
 	if (test__start_subtest("freplace_void"))
 		test_func_replace_void();
+	if (test__start_subtest("freplace_xdp_frags_load"))
+		test_freplace_xdp_frags(true);
+	if (test__start_subtest("freplace_xdp_frags"))
+		test_freplace_xdp_frags(false);
 	if (test__start_subtest("sleepable_fentry_to_xdp"))
 		test_sleepable_fentry_to_xdp();
 }
