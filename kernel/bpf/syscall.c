@@ -4060,6 +4060,7 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 	/* Where the return can be overridden is checked for the target only */
 	if (prog->type == BPF_PROG_TYPE_EXT &&
 	    prog->kprobe_override && !tgt_prog->kprobe_override) {
+		bpf_log(log, "Only the freplace prog calls bpf_override_return().\n");
 		err = -EINVAL;
 		goto out_unlock;
 	}
@@ -4072,6 +4073,7 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 	     tgt_prog->type == BPF_PROG_TYPE_LWT_XMIT ||
 	     tgt_prog->type == BPF_PROG_TYPE_LWT_SEG6LOCAL) &&
 	    prog->cb_access && !tgt_prog->cb_access) {
+		bpf_log(log, "Only the freplace prog accesses skb cb.\n");
 		err = -EINVAL;
 		goto out_unlock;
 	}
@@ -4107,6 +4109,7 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 	/* The same for tail calls, see bpf_prog_test_run_syscall(). */
 	if (prog->type == BPF_PROG_TYPE_EXT && tgt_prog->type == BPF_PROG_TYPE_SYSCALL &&
 	    prog->aux->tail_call_reachable && !tgt_prog->aux->tail_call_reachable) {
+		bpf_log(log, "Only the freplace prog has tail-calls.\n");
 		err = -EINVAL;
 		goto out_unlock;
 	}
