@@ -3871,6 +3871,100 @@ static const struct bpf_link_ops bpf_tracing_link_lops = {
 	.fill_link_info = bpf_tracing_link_fill_link_info,
 };
 
+static int bpf_freplace_ctx_compatible(const struct bpf_prog *prog,
+				       const struct bpf_prog *tgt_prog,
+				       struct bpf_verifier_log *log)
+{
+	/*
+	 * The size of these contexts depends on what the program is attached
+	 * to, or run with. That is compared with max_ctx_offset of the program,
+	 * and nobody looks at the one of its extensions.
+	 */
+	if (prog->aux->max_ctx_offset > tgt_prog->aux->max_ctx_offset) {
+		bpf_log(log, "Freplace prog accesses more ctx than its target.\n");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int bpf_freplace_target_compatible(const struct bpf_prog *prog,
+					  const struct bpf_prog *tgt_prog,
+					  struct bpf_verifier_log *log)
+{
+	int err;
+
+	/*
+	 * It is to prevent modifying struct pt_regs via kprobe_write_ctx=true
+	 * freplace prog. Without this check, kprobe_write_ctx=true freplace
+	 * prog is allowed to attach to kprobe_write_ctx=false kprobe prog, and
+	 * then modify the registers of the kprobe prog's target kernel
+	 * function.
+	 *
+	 * This also blocks the combination of uprobe+freplace, because it is
+	 * unable to recognize the use of the tgt_prog as an uprobe or a kprobe
+	 * by tgt_prog itself. At attach time, uprobe/kprobe is recognized by
+	 * the target perf event flags in __perf_event_set_bpf_prog().
+	 */
+	if (prog->aux->kprobe_write_ctx != tgt_prog->aux->kprobe_write_ctx) {
+		bpf_log(log, "Only one of freplace prog and its target writes to pt_regs.\n");
+		return -EINVAL;
+	}
+
+	/* Where the return can be overridden is checked for the target only */
+	if (prog->kprobe_override && !tgt_prog->kprobe_override) {
+		bpf_log(log, "Only the freplace prog calls bpf_override_return().\n");
+		return -EINVAL;
+	}
+
+	switch (tgt_prog->type) {
+	case BPF_PROG_TYPE_SOCKET_FILTER:
+	case BPF_PROG_TYPE_CGROUP_SKB:
+	case BPF_PROG_TYPE_LWT_IN:
+	case BPF_PROG_TYPE_LWT_OUT:
+	case BPF_PROG_TYPE_LWT_XMIT:
+	case BPF_PROG_TYPE_LWT_SEG6LOCAL:
+		/* bpf_prog_run_save_cb() and bpf_prog_run_clear_cb() look at the target only */
+		if (prog->cb_access && !tgt_prog->cb_access) {
+			bpf_log(log, "Only the freplace prog accesses skb cb.\n");
+			return -EINVAL;
+		}
+		break;
+	case BPF_PROG_TYPE_RAW_TRACEPOINT:
+	case BPF_PROG_TYPE_TRACEPOINT:
+		/*
+		 * An extension runs in the run of its target. One that keeps per-CPU
+		 * state relies on its runs not overlapping on a CPU, so a target that
+		 * is checked per task must run with preemption disabled: marked and
+		 * not sleepable.
+		 */
+		if (prog->percpu_state && (!tgt_prog->percpu_state || tgt_prog->sleepable)) {
+			bpf_log(log,
+				"Freplace prog with per-CPU state needs a target that runs with preemption disabled.\n");
+			return -EINVAL;
+		}
+
+		err = bpf_freplace_ctx_compatible(prog, tgt_prog, log);
+		if (err)
+			return err;
+		break;
+	case BPF_PROG_TYPE_SYSCALL:
+		err = bpf_freplace_ctx_compatible(prog, tgt_prog, log);
+		if (err)
+			return err;
+
+		/* The same for tail calls, see bpf_prog_test_run_syscall(). */
+		if (prog->aux->tail_call_reachable && !tgt_prog->aux->tail_call_reachable) {
+			bpf_log(log, "Only the freplace prog has tail-calls.\n");
+			return -EINVAL;
+		}
+		break;
+	default:
+		break;
+	}
+	return 0;
+}
+
 static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 				   int tgt_prog_fd,
 				   u32 btf_id,
@@ -4037,79 +4131,11 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 		tr = prog->aux->dst_trampoline;
 		tgt_prog = prog->aux->dst_prog;
 	}
-	/*
-	 * It is to prevent modifying struct pt_regs via kprobe_write_ctx=true
-	 * freplace prog. Without this check, kprobe_write_ctx=true freplace
-	 * prog is allowed to attach to kprobe_write_ctx=false kprobe prog, and
-	 * then modify the registers of the kprobe prog's target kernel
-	 * function.
-	 *
-	 * This also blocks the combination of uprobe+freplace, because it is
-	 * unable to recognize the use of the tgt_prog as an uprobe or a kprobe
-	 * by tgt_prog itself. At attach time, uprobe/kprobe is recognized by
-	 * the target perf event flags in __perf_event_set_bpf_prog().
-	 */
-	if (prog->type == BPF_PROG_TYPE_EXT &&
-	    prog->aux->kprobe_write_ctx != tgt_prog->aux->kprobe_write_ctx) {
-		bpf_log(log, "Only one of freplace prog and its target writes to pt_regs.\n");
-		err = -EINVAL;
-		goto out_unlock;
-	}
-	/* Where the return can be overridden is checked for the target only */
-	if (prog->type == BPF_PROG_TYPE_EXT &&
-	    prog->kprobe_override && !tgt_prog->kprobe_override) {
-		bpf_log(log, "Only the freplace prog calls bpf_override_return().\n");
-		err = -EINVAL;
-		goto out_unlock;
-	}
-	/* bpf_prog_run_save_cb() and bpf_prog_run_clear_cb() look at the target only */
-	if (prog->type == BPF_PROG_TYPE_EXT &&
-	    (tgt_prog->type == BPF_PROG_TYPE_SOCKET_FILTER ||
-	     tgt_prog->type == BPF_PROG_TYPE_CGROUP_SKB ||
-	     tgt_prog->type == BPF_PROG_TYPE_LWT_IN ||
-	     tgt_prog->type == BPF_PROG_TYPE_LWT_OUT ||
-	     tgt_prog->type == BPF_PROG_TYPE_LWT_XMIT ||
-	     tgt_prog->type == BPF_PROG_TYPE_LWT_SEG6LOCAL) &&
-	    prog->cb_access && !tgt_prog->cb_access) {
-		bpf_log(log, "Only the freplace prog accesses skb cb.\n");
-		err = -EINVAL;
-		goto out_unlock;
-	}
-	/*
-	 * An extension runs in the run of its target. One that keeps per-CPU
-	 * state relies on its runs not overlapping on a CPU, so a target that
-	 * is checked per task must run with preemption disabled: marked and
-	 * not sleepable.
-	 */
-	if (prog->type == BPF_PROG_TYPE_EXT && prog->percpu_state &&
-	    (tgt_prog->type == BPF_PROG_TYPE_RAW_TRACEPOINT ||
-	     tgt_prog->type == BPF_PROG_TYPE_TRACEPOINT) &&
-	    (!tgt_prog->percpu_state || tgt_prog->sleepable)) {
-		bpf_log(log,
-			"Freplace prog with per-CPU state needs a target that runs with preemption disabled.\n");
-		err = -EINVAL;
-		goto out_unlock;
-	}
-	/*
-	 * The size of these contexts depends on what the program is attached
-	 * to, or run with. That is compared with max_ctx_offset of the program,
-	 * and nobody looks at the one of its extensions.
-	 */
-	if (prog->type == BPF_PROG_TYPE_EXT &&
-	    (tgt_prog->type == BPF_PROG_TYPE_RAW_TRACEPOINT ||
-	     tgt_prog->type == BPF_PROG_TYPE_TRACEPOINT ||
-	     tgt_prog->type == BPF_PROG_TYPE_SYSCALL) &&
-	    prog->aux->max_ctx_offset > tgt_prog->aux->max_ctx_offset) {
-		bpf_log(log, "Freplace prog accesses more ctx than its target.\n");
-		err = -EINVAL;
-		goto out_unlock;
-	}
-	/* The same for tail calls, see bpf_prog_test_run_syscall(). */
-	if (prog->type == BPF_PROG_TYPE_EXT && tgt_prog->type == BPF_PROG_TYPE_SYSCALL &&
-	    prog->aux->tail_call_reachable && !tgt_prog->aux->tail_call_reachable) {
-		bpf_log(log, "Only the freplace prog has tail-calls.\n");
-		err = -EINVAL;
-		goto out_unlock;
+
+	if (prog->type == BPF_PROG_TYPE_EXT) {
+		err = bpf_freplace_target_compatible(prog, tgt_prog, log);
+		if (err)
+			goto out_unlock;
 	}
 
 	err = bpf_link_prime(&link->link.link, &link_primer);
