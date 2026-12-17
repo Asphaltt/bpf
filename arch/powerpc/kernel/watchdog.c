@@ -201,7 +201,8 @@ static bool set_cpu_stuck(int cpu)
 static void watchdog_smp_panic(int cpu)
 {
 	static cpumask_t wd_smp_cpus_ipi; // protected by reporting
-	unsigned long flags;
+	unsigned long flags, si_mask;
+	int all_cpu_backtrace;
 	u64 tb, last_reset;
 	int c;
 
@@ -236,8 +237,10 @@ static void watchdog_smp_panic(int cpu)
 	pr_emerg("CPU %d TB:%lld, last SMP heartbeat TB:%lld (%lldms ago)\n",
 		 cpu, tb, last_reset, tb_to_ns(tb - last_reset) / 1000000);
 
-	if (sysctl_hardlockup_all_cpu_backtrace ||
-	    (hardlockup_si_mask & SYS_INFO_ALL_BT)) {
+	si_mask = READ_ONCE(hardlockup_si_mask);
+	all_cpu_backtrace = sysctl_hardlockup_all_cpu_backtrace ||
+			    (si_mask & SYS_INFO_ALL_BT);
+	if (all_cpu_backtrace) {
 		trigger_allbutcpu_cpu_backtrace(cpu);
 		cpumask_clear(&wd_smp_cpus_ipi);
 	} else {
@@ -251,7 +254,8 @@ static void watchdog_smp_panic(int cpu)
 		}
 	}
 
-	sys_info(hardlockup_si_mask & ~SYS_INFO_ALL_BT);
+	si_mask = sys_info_mask(si_mask);
+	__sys_info(si_mask & ~(all_cpu_backtrace ? SYS_INFO_ALL_BT : 0));
 	if (hardlockup_panic)
 		nmi_panic(NULL, "Hard LOCKUP");
 
@@ -371,7 +375,8 @@ static void watchdog_timer_interrupt(int cpu)
 
 DEFINE_INTERRUPT_HANDLER_NMI(soft_nmi_interrupt)
 {
-	unsigned long flags;
+	unsigned long flags, si_mask;
+	int all_cpu_backtrace;
 	int cpu = raw_smp_processor_id();
 	u64 tb;
 
@@ -418,11 +423,14 @@ DEFINE_INTERRUPT_HANDLER_NMI(soft_nmi_interrupt)
 
 		xchg(&__wd_nmi_output, 1); // see wd_lockup_ipi
 
-		if (sysctl_hardlockup_all_cpu_backtrace ||
-		    (hardlockup_si_mask & SYS_INFO_ALL_BT))
+		si_mask = READ_ONCE(hardlockup_si_mask);
+		all_cpu_backtrace = sysctl_hardlockup_all_cpu_backtrace ||
+				    (si_mask & SYS_INFO_ALL_BT);
+		if (all_cpu_backtrace)
 			trigger_allbutcpu_cpu_backtrace(cpu);
 
-		sys_info(hardlockup_si_mask & ~SYS_INFO_ALL_BT);
+		si_mask = sys_info_mask(si_mask);
+		__sys_info(si_mask & ~(all_cpu_backtrace ? SYS_INFO_ALL_BT : 0));
 		if (hardlockup_panic)
 			nmi_panic(regs, "Hard LOCKUP");
 

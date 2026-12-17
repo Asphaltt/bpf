@@ -24,11 +24,6 @@ static const char * const si_names[] = {
 	[ilog2(SYS_INFO_BLOCKED_TASKS)]		= "blocked_tasks",
 };
 
-/*
- * Default kernel sys_info mask.
- * If a kernel module calls sys_info() with "parameter == 0", then
- * this mask will be used.
- */
 static unsigned long kernel_si_mask;
 
 /* Expecting string like "xxx_sys_info=tasks,mem,timers,locks,ftrace,..." */
@@ -136,7 +131,12 @@ static int __init sys_info_sysctl_init(void)
 subsys_initcall(sys_info_sysctl_init);
 #endif
 
-static void __sys_info(unsigned long si_mask)
+unsigned long sys_info_mask(unsigned long si_mask)
+{
+	return si_mask ?: READ_ONCE(kernel_si_mask);
+}
+
+void __sys_info(unsigned long si_mask)
 {
 	if (si_mask & SYS_INFO_TASKS)
 		show_state();
@@ -160,12 +160,7 @@ static void __sys_info(unsigned long si_mask)
 		show_state_filter(TASK_UNINTERRUPTIBLE);
 }
 
-void sys_info_with_extra(unsigned long si_mask, unsigned long extra)
-{
-	__sys_info((si_mask ? : READ_ONCE(kernel_si_mask)) | extra);
-}
-
 void sys_info(unsigned long si_mask)
 {
-	sys_info_with_extra(si_mask, 0);
+	__sys_info(sys_info_mask(si_mask));
 }
