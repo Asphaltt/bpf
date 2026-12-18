@@ -30,6 +30,12 @@ static const struct link_log_case {
 	{ "uprobe_multi", BPF_PROG_TYPE_KPROBE, BPF_TRACE_UPROBE_MULTI, NULL,
 	  { .uprobe_multi = { .cnt = 1, .offsets = (const unsigned long[]){ 0 } } },
 	  -EINVAL, "uprobe_multi.path must be set" },
+	{ "netns", BPF_PROG_TYPE_SK_LOOKUP, BPF_SK_LOOKUP, NULL,
+	  {}, -EBADF, "Invalid target_fd" },
+	{ "sock_map", BPF_PROG_TYPE_SK_SKB, BPF_SK_SKB_VERDICT, NULL,
+	  {}, -EINVAL, "Map type must be SOCKMAP or SOCKHASH" },
+	{ "netfilter", BPF_PROG_TYPE_NETFILTER, BPF_NETFILTER, NULL,
+	  {}, -EAFNOSUPPORT, "Invalid netfilter.pf" },
 };
 
 static void run_test(const struct link_log_case *test)
@@ -70,6 +76,13 @@ static void run_test(const struct link_log_case *test)
 			goto out;
 		close_target_fd = true;
 		break;
+	case BPF_PROG_TYPE_SK_SKB:
+		target_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, NULL, 4, 4, 1, NULL);
+		if (!ASSERT_OK_FD(target_fd, "bpf_map_create"))
+			goto out;
+		close_target_fd = true;
+		break;
+	case BPF_PROG_TYPE_SK_LOOKUP:
 	case BPF_PROG_TYPE_PERF_EVENT:
 		target_fd = -1;
 		break;
